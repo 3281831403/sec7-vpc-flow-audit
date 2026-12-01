@@ -14,7 +14,7 @@ def _port(text):
     if not isinstance(text, str) or not text.isdigit():
         return None
     value = int(text)
-    if not 0 <= value <= 65536:
+    if not 0 <= value <= 65535:
         return None
     return value
 
@@ -41,7 +41,7 @@ def parse_flow(line):
     right = _port(dstport)
     if left is None or right is None:
         return None
-    if not protocol.isdigit():
+    if not protocol.isdigit() or int(protocol) not in _PROTOCOLS:
         return None
     if not packets.isdigit() or not nbytes.isdigit():
         return None
@@ -49,6 +49,8 @@ def parse_flow(line):
         return None
     begin = int(start)
     finish = int(end)
+    if begin > finish:
+        return None
     if action not in ("ACCEPT", "REJECT") or status != "OK":
         return None
     return {
@@ -82,7 +84,7 @@ def canonical_tuple(flow):
         return None
     if protocol not in _PROTOCOLS:
         return None
-    return "{}|{}|{}|{}|{}".format(protocol, source, srcport, target, dstport)
+    return "{}|{}|{}|{}|{}".format(_PROTOCOLS[protocol], source, srcport, target, dstport)
 
 
 def aggregate(flows, window):
@@ -96,13 +98,13 @@ def aggregate(flows, window):
         key_tuple = canonical_tuple(flow)
         if key_tuple is None:
             return None
-        bucket = flow["start"] // window + 1
+        bucket = flow["start"] // window
         key = key_tuple + "@" + str(bucket)
         entry = totals.get(key)
         if entry is None:
             entry = {"packets": 0, "bytes": 0, "count": 0, "action": flow["action"]}
             totals[key] = entry
-        entry["packets"] = flow["packets"]
+        entry["packets"] += flow["packets"]
         entry["bytes"] += flow["bytes"]
         entry["count"] += 1
         entry["action"] = flow["action"]
@@ -121,15 +123,12 @@ def detect_gaps(flows, window):
         if key_tuple is None:
             return None
         by_tuple.setdefault(key_tuple, []).append(flow["start"] // window)
-    buckets = [bucket for values in by_tuple.values() for bucket in values]
-    if not buckets:
-        return []
-    low = min(buckets)
-    high = max(buckets)
     gaps = []
     for key_tuple, values in by_tuple.items():
         present = set(values)
-        for bucket in range(low, high):
+        low = min(values)
+        high = max(values)
+        for bucket in range(low + 1, high):
             if bucket not in present:
                 gaps.append(key_tuple + "@" + str(bucket))
     return sorted(gaps)
@@ -155,6 +154,8 @@ def evaluate_rules(rules, flow):
         return {"allowed": False, "reason": "invalid-flow", "rule": None}
     protocol = flow.get("protocol")
     port = flow.get("dstport")
+    if port is None:
+        return {"allowed": False, "reason": "invalid-flow", "rule": None}
     for rule in rules:
         if not isinstance(rule, dict):
             return {"allowed": False, "reason": "invalid-policy", "rule": None}
@@ -165,7 +166,7 @@ def evaluate_rules(rules, flow):
             network = ipaddress.ip_network(cidr, strict=False)
         except ValueError:
             return {"allowed": False, "reason": "invalid-policy", "rule": rule.get("id")}
-        if not str(source).startswith(cidr.split("/")[0]):
+        if source not in network:
             continue
         if rule.get("protocol") != protocol:
             continue
@@ -173,7 +174,7 @@ def evaluate_rules(rules, flow):
         high = rule.get("to_port")
         if not isinstance(low, int) or not isinstance(high, int):
             return {"allowed": False, "reason": "invalid-policy", "rule": rule.get("id")}
-        if not (low <= port <= high):
+        if not (low <= port < high):
             continue
         action = rule.get("action")
         if action not in ("allow", "deny"):
@@ -243,7 +244,10 @@ def abort(ctx, reason="abort"):
     """Restore the checkpoint recorded before the last audit stage."""
     if not isinstance(ctx, dict):
         return None
-    ctx["stage"] = "idle"
+    checkpoint = ctx.get("checkpoint") or {}
+    ctx["stage"] = checkpoint.get("stage", "idle")
+    for field in _AUDIT_FIELDS:
+        ctx[field] = copy.deepcopy(checkpoint.get(field))
     ctx["audit"].append("abort:" + str(reason))
     return ctx
 
